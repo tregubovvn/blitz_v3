@@ -1,7 +1,7 @@
 'use strict';
 
 /* =====================================================================
-   Блиц-опрос — страница студента.
+   Блиц-опрос — страница студента (данные — Supabase, схема blitz).
    Вход только с ФИО (минимум фамилию и имя) и ТОЛЬКО в комнату,
    которую преподаватель уже создал (иначе — сообщение об ошибке).
    Первая страница сайта (index.html) — вход только для студентов;
@@ -31,6 +31,17 @@
    итоговый балл и место в общем рейтинге.
    ===================================================================== */
 
+import {
+  CHOICE_OPTIONS, GRACE_SECONDS, POLL_MS, GROUP_NAMES,
+  optionLabel, fmtTime, rankFromScores, rankByPoints, topByPoints, rankTeams,
+  isSimilarText, normText, safeId, safeRoom, validFullName
+} from './core.js';
+
+import {
+  syncClock, serverNow, dbPing, dbGetRoom, dbAddStudent,
+  dbGetMyAnswer, dbPutAnswer, dbGetBonus, dbSaveBonus, dbGetScores, subscribeRoom
+} from './db.js';
+
 const $ = function (id) { return document.getElementById(id); };
 
 let room = null;
@@ -52,6 +63,10 @@ let finalShown = false;
 let lastResults = null;
 let judgeRoundShown = 0;
 let lastKnownPoints = null;// очки до текущего раунда (для «+X за раунд»)
+let tickBusy = false;
+let tickQueued = false;
+let tickTimer = null;
+let unsub = null;          // отписка от Realtime
 const RING_C = 326.73;     // длина окружности таймера (r=52)
 
 /* ---------------- переключение экранов ---------------- */
@@ -82,8 +97,8 @@ function setRing(pct, low) {
   if (r && !h) $('in-room').value = r;
   const n = r && localStorage.getItem('blitz_name_' + r);
   if (n) $('in-name').value = n;
-  /* индикатор связи ещё ДО входа: достаточно знать, что сервер доступен */
-  fetch(apiUrl('rooms/'), { cache: 'no-store' })
+  /* индикатор связи ещё ДО входа: достаточно знать, что Supabase доступен */
+  dbPing()
     .then(function () { setConn(true); })
     .catch(function () { setConn(false); });
 })();
@@ -110,9 +125,9 @@ async function join() {
   name = clean;
   $('btn-join').disabled = true;
   try {
-    await syncClock();
+    await syncClock(true);
     // войти можно ТОЛЬКО в комнату, созданную преподавателем
-    const st = await apiGet('rooms/' + room + '.json');
+    const st = await dbGetRoom(room);
     if (!st) {
       errEl.textContent = 'Комната «' + room + '» не найдена: преподаватель ещё не создал её. Проверьте код.';
       $('btn-join').disabled = false;
@@ -129,19 +144,13 @@ async function join() {
     localStorage.setItem('blitz_room', room);
     // профиль студента создаём один раз: накопленные очки хранит
     // преподаватель, повторный вход (обновление страницы) их не сбрасывает
-    const exist = await apiGet('students/' + room + '/' + sid + '.json');
-    if (!exist) {
-      await apiPut('students/' + room + '/' + sid + '.json', {
-        sid: sid, name: name, at: new Date().toISOString()
-      });
-    }
+    await dbAddStudent(room, sid, name);
     $('wait-text').textContent = 'Вы в комнате. Ждём начала…';
     $('panel-personal').classList.remove('hidden');
     renderPersonal();
     await loadBonusMine();
     show('sec-wait');
-    clearInterval(pollInt);
-    pollInt = setInterval(tick, POLL_MS);
+    startPolling();
     tick();
   } catch (e) {
     errEl.textContent = 'Не удалось подключиться: ' + e.message +
@@ -150,8 +159,25 @@ async function join() {
   $('btn-join').disabled = false;
 }
 
+/* ---------------- фоновое обновление: Realtime + запасной опрос ----------------
+   Изменения комнаты и очков приходят событиями Supabase Realtime
+   (subscribeRoom) и сразу запускают tick(); раз в POLL_MS tick()
+   выполняется сам — на случай пропущенного события или обрыва связи. */
+
+function startPolling() {
+  clearInterval(pollInt);
+  pollInt = setInterval(tick, POLL_MS);
+  if (unsub) { unsub(); unsub = null; }
+  if (room) unsub = subscribeRoom(room, ['rooms', 'scores'], scheduleTick);
+}
+
+function scheduleTick() {
+  clearTimeout(tickTimer);
+  tickTimer = setTimeout(tick, 150);
+}
+
 /* ---------------- бонусы (×2, ×3, «Время») ----------------
-   Файл bonuses/{room}/{sid}.json: {sid, name, double, triple, time, used[]},
+   Строка bonuses/{room}/{sid}: {sid, name, double, triple, time, used[]},
    где double/triple/time — номер вопроса, на который заряжен бонус.
    Зарядить можно только до показа вопроса (в лобби и на экране проверки),
    каждый бонус — один раз за тест. ×2/×3 умножают очки раунда
@@ -163,9 +189,8 @@ const BONUS_LABELS = { double: '×2', triple: '×3', time: '«Время»' };
 
 async function loadBonusMine() {
   try {
-    const b = await apiGet('bonuses/' + room + '/' + sid + '.json');
-    bonuses = (b && typeof b === 'object') ? b
-      : { sid: sid, name: name, double: null, triple: null, time: null, used: [] };
+    const b = await dbGetBonus(room, sid);
+    bonuses = b || { sid: sid, name: name, double: null, triple: null, time: null, used: [] };
   } catch (e) { /* оставляем локальное состояние */ }
   renderBonuses();
 }
@@ -226,7 +251,7 @@ async function armBonus(k) {
     bonuses[k] = target;
   }
   renderBonuses();
-  try { await apiPut('bonuses/' + room + '/' + sid + '.json', bonuses); }
+  try { await dbSaveBonus(room, bonuses); }
   catch (e) { /* при следующей попытке отправим снова */ }
 }
 
@@ -329,9 +354,12 @@ function renderPersonal() {
 /* ---------------- фоновый опрос ---------------- */
 
 async function tick() {
+  if (tickBusy) { tickQueued = true; return; }
+  if (!room) return;
+  tickBusy = true;
   try {
     syncClock();
-    const st = await apiGet('rooms/' + room + '.json');
+    const st = await dbGetRoom(room);
     setConn(true);
     state = st;
     if (!st) {
@@ -345,7 +373,7 @@ async function tick() {
         : 'Комната не найдена. Преподаватель ещё не создал её — проверьте код.';
       return;
     }
-    try { lastResults = await apiGet('results/' + room + '.json'); }
+    try { lastResults = { scores: await dbGetScores(room) }; }
     catch (e) { /* оставляем предыдущие данные */ }
     renderPersonal();
     if (st.status === 'active' && st.round) {
@@ -363,6 +391,9 @@ async function tick() {
     }
   } catch (e) {
     setConn(false);
+  } finally {
+    tickBusy = false;
+    if (tickQueued) { tickQueued = false; scheduleTick(); }
   }
 }
 
@@ -378,7 +409,7 @@ async function showQuestion(st) {
 
   // после перезагрузки страницы: возможно, ответ уже отправлен
   try {
-    const prev = await apiGet('answers/' + room + '/r' + st.round + '_' + sid + '.json');
+    const prev = await dbGetMyAnswer(room, st.round, sid);
     if (prev) {
       lastAnswer = prev.answer;
       wasSkip = !!prev.skip;
@@ -468,13 +499,12 @@ async function submit(answer, skip) {
   lastAnswer = skip ? '(пропуск)' : answer;
   wasSkip = !!skip;
   try {
-    await apiPut('answers/' + room + '/r' + state.round + '_' + sid + '.json', {
+    await dbPutAnswer(room, state.round, {
       sid: sid,
       name: name,
       answer: lastAnswer,
       elapsed: Math.round(elapsed * 10) / 10,
-      skip: !!skip,
-      at: new Date().toISOString()
+      skip: !!skip
     });
     $('sent-text').textContent = skip
       ? 'Вопрос пропущен (−3, серия сохранится). Ждём остальных…'
@@ -562,7 +592,7 @@ function showFinal() {
   let rows = null;
   if (st && Array.isArray(st.standings) && st.standings.length) {
     rows = st.standings;                       // преподаватель прислал итоги
-  } else if (lastResults && lastResults.finished) {
+  } else if (st && st.status === 'done' && lastResults) {
     rows = rankFromScores(lastResults.scores, sharesFromState()); // считаем сами из результатов
   }
   if (!rows) {

@@ -1,16 +1,16 @@
 'use strict';
 
 /* =====================================================================
-   Блиц-опрос — панель преподавателя.
-   Открывается ТОЛЬКО по прямой ссылке …/blitz/teacher.html; первая
+   Блиц-опрос — панель преподавателя (данные — Supabase, схема blitz).
+   Открывается ТОЛЬКО по прямой ссылке …/teacher.html; первая
    страница (index.html) — вход только для студентов.
 
    — Первая страница панели: создание комнаты + СТАТИСТИКА завершённых
      тестов (дата, название темы, просмотр результатов каждого теста).
    — Каждая комната работает ровно на ОДИН тест; после завершения
      результаты всех студентов сохраняются в общую статистику,
-     комната закрывается и УДАЛЯЕТСЯ — войти в неё снова нельзя,
-     пока преподаватель не создаст её заново.
+     комната закрывается и УДАЛЯЕТСЯ (каскадом вместе со всеми данными) —
+     войти в неё снова нельзя, пока преподаватель не создаст её заново.
    — Название темы преподаватель указывает в панели комнаты
      (по умолчанию «Тестирование студентов»).
    — Вопросы преподаватель НЕ пишет: выбирает только ТИП раунда.
@@ -43,18 +43,31 @@
      Баллы команды = сумма баллов участников; группы распределяются
      между КОМАНДАМИ по тем же долям; дополнительно показывается
      таблица команд.
+   — Обновление данных: события Supabase Realtime запускают tick(),
+     раз в POLL_MS он выполняется сам (запасной опрос).
    ===================================================================== */
+
+import {
+  CHOICE_SECONDS, TEXT_SECONDS, GRACE_SECONDS, POLL_MS,
+  GROUP_NAMES, S_CORRECT, S_WRONG, S_SKIP, S_TIMEOUT, MISS_PENALTY_SEC, TIME_BONUS_SEC,
+  streakMult, speedBonus, normText, isSimilarText, textCluster,
+  safeRoom, randomRoom, fmtTime, rankFromScores, rankTeams
+} from './core.js';
+
+import {
+  syncClock, serverNow, dbGetRoom, dbCreateRoom, dbSaveRoom, dbDeleteRoom, dbRoomsByStatus,
+  dbGetStudents, dbDeleteStudent, dbDeleteAllStudents,
+  dbGetAnswers, dbGetBonuses, dbSaveBonus, dbGetScores, dbSaveScores,
+  dbGetRounds, dbSaveRound, dbGetStats, dbAddStat, subscribeRoom
+} from './db.js';
 
 const $ = function (id) { return document.getElementById(id); };
 
 let room = null;
-let auth = null;               // 'Basic ...' если задан пароль учителя
-let state = null;              // содержимое rooms/{room}.json
-let students = {};             // sid -> {name}
-const seenStudents = new Map();// файл -> sid (чтобы уметь удалять)
-const seenAnswerFiles = new Set();
+let state = null;              // комната в JS-виде (см. core.js: normRoom)
+let students = {};             // sid -> {name, at}
 let answersByRound = {};       // номер раунда -> sid -> {name, answer, elapsed, skip}
-let bonusesCache = {};         // sid -> файл бонусов {double, triple, time, used[]}
+let bonusesCache = {};         // sid -> {sid, name, double, triple, time, used[]}
 let teamsPutTimer = null;      // отложенная запись распределения по командам
 let revealedZero = false;      // ответы раскрыты по окончании отсчёта
 let screen = 'stats';
@@ -66,11 +79,29 @@ let judged = false;            // раунд уже проверен
 let judging = false;           // идёт запись проверки (защита от двойного клика)
 let lastJudgedKey = null;      // отмеченный правильный ответ
 let lastJudgedTitle = '';
-let lastResults = null;
+let lastResults = null;        // {scores, rounds, teams, ...} — как раньше results/{room}.json
 let statsCache = null;
 let recalcInt = null;          // таймер анимации пересчёта итогов
+let tickBusy = false;
+let tickQueued = false;
+let tickTimer = null;
+let unsub = null;              // отписка от Realtime
 const RECALC_MS = 5000;        // пауза после проверки раунда
 const RING_C = 326.73;         // длина окружности таймера (r=52)
+
+/* Сброс локального состояния при переходе в другую комнату */
+function resetRoomState() {
+  students = {};
+  answersByRound = {};
+  bonusesCache = {};
+  lastResults = null;
+  judged = false;
+  judging = false;
+  lastJudgedKey = null;
+  lastJudgedTitle = '';
+  curRound = 0;
+  revealedZero = false;
+}
 
 /* ---------------- переключение экранов ---------------- */
 
@@ -116,7 +147,7 @@ function runRecalcCountdown() {
 async function finishRoundPause() {
   try {
     state.status = 'lobby';
-    await apiPut('rooms/' + room + '.json', state, auth);
+    state = await dbSaveRoom(state);
   } catch (e) { /* повторим при следующем действии */ }
   backToLobby();
 }
@@ -141,7 +172,7 @@ async function loadStats() {
   p.textContent = 'Загрузка…';
   list.appendChild(p);
   try {
-    statsCache = await apiGet('stats.json', auth);
+    statsCache = await dbGetStats();
     setConn(true);
   } catch (e) {
     setConn(false);
@@ -284,17 +315,15 @@ $('btn-open').addEventListener('click', createRoom);
 
 async function createRoom() {
   const wanted = safeRoom($('room-id').value);
-  const pass = $('teacher-pass').value.trim();
-  auth = pass ? 'Basic ' + btoa('teacher:' + pass) : null;
   /* настройки долей групп и режима команд (проверка — до блокировки кнопки) */
   const cfg = readRoomConfig();
   if (!cfg) return;
   $('btn-open').disabled = true;
   try {
-    await syncClock();
+    await syncClock(true);
     let st = null;
     if (wanted) {
-      st = await apiGet('rooms/' + wanted + '.json', auth);
+      st = await dbGetRoom(wanted);
       if (st && st.status === 'done') {
         if (!confirm('Комната ' + wanted + ' уже использована для теста.\n' +
           'Все её данные на сервере будут удалены, и она будет создана заново с этим кодом.\n\n' +
@@ -308,22 +337,37 @@ async function createRoom() {
       }
       room = wanted;
     } else {
-      do { room = randomRoom(); st = await apiGet('rooms/' + room + '.json', auth); }
-      while (st); // автокод ищем, пока не попадём на свободный
+      // автокод ищем, пока не попадём на свободный
+      do { room = randomRoom(); st = await dbGetRoom(room); } while (st);
     }
     if (!st) {
-      state = { status: 'lobby', round: 0, topic: 'Тестирование студентов', created: new Date().toISOString(),
-        groups: cfg.groups, teamMode: cfg.teamMode, teamSize: cfg.teamSize, teams: [] };
-      await apiPut('rooms/' + room + '.json', state, auth);
+      const fresh = {
+        code: room,
+        status: 'lobby',
+        round: 0,
+        topic: 'Тестирование студентов',
+        groups: cfg.groups,
+        teamMode: cfg.teamMode,
+        teamSize: cfg.teamSize,
+        teams: []
+      };
+      try {
+        state = await dbCreateRoom(fresh);
+      } catch (e) {
+        // комнату успели создать параллельно — берём существующую
+        if (e.code === '23505') state = await dbGetRoom(room);
+        else throw e;
+      }
     } else {
       state = st; // возобновляем незавершённую комнату (настройки — из её состояния)
     }
+    resetRoomState();
     $('room-id').value = '';
     localStorage.setItem('blitz_teach_room', room);
     enterLobby();
   } catch (e) {
     alert('Не удалось создать комнату: ' + e.message +
-      '\nПроверьте настройки сервера: ' + API_BASE);
+      '\nПроверьте, что выполнен supabase/schema.sql и схема blitz открыта в Data API.');
   }
   $('btn-open').disabled = false;
 }
@@ -334,7 +378,10 @@ function enterLobby() {
   show('sec-lobby');
   clearInterval(roundTimerInt);
   clearInterval(pollInt);
-  pollInt = setInterval(tick, 1200);
+  pollInt = setInterval(tick, POLL_MS);
+  // Realtime: события таблиц комнаты запускают tick(); опрос остаётся запасным
+  if (unsub) { unsub(); unsub = null; }
+  unsub = subscribeRoom(room, ['rooms', 'students', 'answers', 'bonuses', 'scores', 'rounds'], scheduleTick);
   showRound(false);
   renderLobby();
   tick();
@@ -343,20 +390,14 @@ function enterLobby() {
 /* ---------------- уборка брошенных комнат ----------------
    Данные комнаты удаляются в браузере через ~10 секунд после «Завершить
    тест» (чтобы студенты успели прочитать итоги). Если вкладку закрыли
-   раньше — файлы остаются на сервере. При каждом открытии панели находим
-   комнаты в статусе «done» (уже сохранены в статистике и больше не нужны)
-   и удаляем их вместе со всеми данными: студенты, ответы, бонусы,
-   результаты и сам файл комнаты. */
+   раньше — комната остаётся в статусе done. При каждом открытии панели
+   находим такие комнаты (они уже сохранены в статистике) и удаляем их:
+   DELETE комнаты каскадом стирает студентов, ответы, бонусы, очки и раунды. */
 async function janitorSweep() {
-  let files = [];
-  try { files = await apiList('rooms'); } catch (e) { return; }
-  for (const f of files) {
-    try {
-      const st = await apiGet('rooms/' + f, auth);
-      if (st && st.status === 'done') {
-        await cleanupRoom(f.replace(/\.json$/, ''));
-      }
-    } catch (e) { /* пропускаем недоступную комнату */ }
+  let codes = [];
+  try { codes = await dbRoomsByStatus('done'); } catch (e) { return; }
+  for (const c of codes) {
+    try { await cleanupRoom(c); } catch (e) { /* пропускаем недоступную комнату */ }
   }
 }
 
@@ -368,11 +409,12 @@ async function janitorSweep() {
   const saved = localStorage.getItem('blitz_teach_room');
   if (!saved) return;
   try {
-    await syncClock();
-    const st = await apiGet('rooms/' + saved + '.json', auth);
+    await syncClock(true);
+    const st = await dbGetRoom(saved);
     if (st && st.status !== 'done') {
       room = saved;
       state = st;
+      resetRoomState();
       curRound = st.round || 0;
       if (st.status === 'judge') {
         judged = true;
@@ -397,7 +439,7 @@ $('in-topic').addEventListener('change', async function () {
   const v = $('in-topic').value.trim().slice(0, 120);
   state.topic = v || 'Тестирование студентов';
   $('in-topic').value = state.topic;
-  try { await apiPut('rooms/' + room + '.json', state, auth); } catch (e) { /* повторим позже */ }
+  try { state = await dbSaveRoom(state); } catch (e) { /* повторим позже */ }
 });
 
 /* ---------------- доли групп и команды ---------------- */
@@ -486,7 +528,7 @@ function scheduleTeamsSave() {
   teamsPutTimer = setTimeout(async function () {
     if (teamsSaveBusy || !room || !state) return;
     teamsSaveBusy = true;
-    try { await apiPut('rooms/' + room + '.json', state, auth); } catch (e) { /* повторим */ }
+    try { state = await dbSaveRoom(state); } catch (e) { /* повторим */ }
     teamsSaveBusy = false;
   }, 700);
 }
@@ -580,96 +622,71 @@ function applyTeamGroups(rows, teamRows) {
   }
 })();
 
-/* ---------------- фоновый опрос ---------------- */
+/* ---------------- фоновое обновление: Realtime + запасной опрос ---------------- */
+
+function scheduleTick() {
+  clearTimeout(tickTimer);
+  tickTimer = setTimeout(tick, 150);
+}
 
 async function tick() {
+  if (tickBusy) { tickQueued = true; return; }
+  if (!room || screen !== 'lobby') return;
+  tickBusy = true;
   try {
     syncClock();
-    const st = await apiGet('rooms/' + room + '.json', auth);
+    const st = await dbGetRoom(room);
     setConn(true);
     if (st) state = st;
     if (!state) return;
-    await pollStudents();
-    if (screen === 'lobby') {
-      try { lastResults = await apiGet('results/' + room + '.json', auth); }
-      catch (e) { /* оставляем предыдущие данные */ }
-      if (state.status === 'active') {
-        if (state.round !== curRound) enterRound();
-        await pollAnswers(state.round);
-        showRound(true);
-        renderRound();
-      } else if (state.status === 'judge') {
-        curRound = state.round;
-        await pollAnswers(state.round);
-        showRound(true);
-        renderRound();
-      } else {                               // lobby — между раундами
-        if (roundBoxOn && !judged) showRound(false);
-        renderLobby();
-      }
+    await refreshStudents();
+    if (screen !== 'lobby') return;
+    const scores = await dbGetScores(room);
+    const rounds = await dbGetRounds(room);
+    const tRows = state.teamMode ? rankTeams(scores, state.teams, currentShares()) : [];
+    lastResults = { scores: scores, rounds: rounds, teams: tRows };
+    await refreshBonuses();
+    if (state.status === 'active') {
+      if (state.round !== curRound) enterRound();
+      answersByRound[state.round] = await dbGetAnswers(room, state.round);
+      showRound(true);
+      renderRound();
+    } else if (state.status === 'judge') {
+      curRound = state.round;
+      answersByRound[state.round] = await dbGetAnswers(room, state.round);
+      showRound(true);
+      renderRound();
+    } else {                               // lobby — между раундами
+      if (roundBoxOn && !judged) showRound(false);
+      renderLobby();
     }
   } catch (e) {
     setConn(false);
+  } finally {
+    tickBusy = false;
+    if (tickQueued) { tickQueued = false; scheduleTick(); }
   }
 }
 
-async function pollStudents() {
-  let files;
-  try { files = await apiList('students/' + room); } catch (e) { return; }
-  for (const f of files) {
-    if (seenStudents.has(f)) continue;
-    try {
-      const d = await apiGet('students/' + room + '/' + f);
-      const sid = f.replace(/\.json$/, '');
-      if (d && d.name) {
-        students[d.sid || sid] = { name: d.name, at: d.at || '' };
-        seenStudents.set(f, d.sid || sid);
-        loadBonus(sid);
-        assignTeam(sid);   // режим команд: новый студент занимает место
-      }
-    } catch (e) { /* пропускаем битый файл */ }
-  }
-}
-
-async function pollAnswers(n) {
-  let files;
-  try { files = await apiList('answers/' + room); } catch (e) { return; }
-  const pref = 'r' + n + '_';
-  for (const f of files) {
-    if (!f.startsWith(pref) || seenAnswerFiles.has(f)) continue;
-    seenAnswerFiles.add(f);
-    try {
-      const d = await apiGet('answers/' + room + '/' + f);
-      const sid = f.slice(pref.length, -5);
-      if (d) {
-        answersByRound[n] = answersByRound[n] || {};
-        answersByRound[n][sid] = {
-          name: d.name || sid,
-          answer: d.answer,
-          elapsed: +d.elapsed || 0,
-          skip: !!d.skip
-        };
-      }
-    } catch (e) { /* пропускаем битый файл */ }
+/* Свежий список студентов; в режиме команд новые студенты занимают
+   свободные места в командах (assignTeam идемпотентна). */
+async function refreshStudents() {
+  const list = await dbGetStudents(room);
+  students = list;
+  if (state && state.teamMode && (state.round || 0) >= 1) {
+    Object.keys(list).forEach(function (sid) { assignTeam(sid); });
   }
 }
 
 /* ---------------- бонусы студентов ----------------
-   Файл bonuses/{room}/{sid}.json: {sid, name, double, triple, time, used[]},
+   Строка bonuses/{room}/{sid}: {sid, name, double, triple, time, used[]},
    где double/triple/time — номер вопроса, на который заряжен бонус,
    а used — список уже израсходованных. Заряд доступен студенту только
    до показа вопроса. Преподаватель применяет бонус при проверке раунда
    и помечает его израсходованным. */
-async function loadBonus(sid) {
-  try {
-    const b = await apiGet('bonuses/' + room + '/' + sid + '.json', auth);
-    if (b && typeof b === 'object') bonusesCache[sid] = b;
-    else delete bonusesCache[sid];
-  } catch (e) { delete bonusesCache[sid]; }
-}
-
 async function refreshBonuses() {
-  await Promise.all(Object.keys(students).map(function (sid) { return loadBonus(sid); }));
+  try { bonusesCache = await dbGetBonuses(room); }
+  catch (e) { /* оставляем предыдущие данные */ }
 }
 
 /* подпись студента в списке ответов: какие бонусы заряжены на этот раунд */
@@ -720,10 +737,10 @@ async function deleteStudent(sid) {
   if (!students[sid]) return;
   if (!confirm('Удалить студента «' + students[sid].name + '» из комнаты?')) return;
   try {
-    await apiDelete('students/' + room + '/' + sid + '.json', auth);
-  } catch (e) { /* файла могло уже не быть */ }
+    await dbDeleteStudent(room, sid);   // ответы, бонусы и очки удалятся каскадом
+  } catch (e) { /* уже удалён */ }
   delete students[sid];
-  seenStudents.delete(sid + '.json');
+  delete bonusesCache[sid];
   if (state && Array.isArray(state.teams)) {
     let touched = false;
     state.teams.forEach(function (tm) {
@@ -738,7 +755,6 @@ async function deleteStudent(sid) {
   }
   if (lastResults && lastResults.scores && lastResults.scores[sid]) {
     delete lastResults.scores[sid];
-    try { await apiPut('results/' + room + '.json', lastResults, auth); } catch (e) { /* не критично */ }
   }
   renderStudents();
 }
@@ -747,23 +763,17 @@ $('btn-del-all').addEventListener('click', async function () {
   const sids = Object.keys(students);
   if (!sids.length) { alert('В комнате нет студентов.'); return; }
   if (!confirm('Удалить ВСЕХ студентов (' + sids.length + ') из комнаты?')) return;
-  for (const sid of sids) {
-    try {
-      await apiDelete('students/' + room + '/' + sid + '.json', auth);
-    } catch (e) { /* пропускаем */ }
-    delete students[sid];
-    seenStudents.delete(sid + '.json');
-  }
+  try {
+    await dbDeleteAllStudents(room);
+  } catch (e) { /* пропускаем */ }
+  students = {};
+  bonusesCache = {};
+  answersByRound = {};
   if (state && Array.isArray(state.teams)) {
     state.teams.forEach(function (tm) { tm.sids = []; tm.names = []; });
     scheduleTeamsSave();
   }
-  if (lastResults && lastResults.scores) {
-    Object.keys(lastResults.scores).forEach(function (sid) {
-      if (!students[sid]) delete lastResults.scores[sid];
-    });
-    try { await apiPut('results/' + room + '.json', lastResults, auth); } catch (e) { /* не критично */ }
-  }
+  if (lastResults && lastResults.scores) lastResults.scores = {};
   renderStudents();
 });
 
@@ -811,6 +821,8 @@ $('btn-copy').addEventListener('click', async function () {
   setTimeout(function () { $('btn-copy').textContent = 'Копировать'; }, 1500);
 });
 
+$('btn-refresh').addEventListener('click', loadStats);
+
 /* ---------------- раунды ---------------- */
 
 $('btn-choice').addEventListener('click', function () { startRound('choice'); });
@@ -823,22 +835,15 @@ async function startRound(type) {
   if (state.teamMode && !(Array.isArray(state.teams) && state.teams.length)) {
     state.teams = buildTeams();
   }
-  const st = {
-    status: 'active',
-    round: next,
-    type: type,
-    duration: duration,
-    topic: state.topic || 'Тестирование студентов',
-    startedAt: serverNow(),
-    lastCorrect: null,
-    groups: state.groups || { gold: 50, silver: 30, bronze: 20 },
-    teamMode: !!state.teamMode,
-    teamSize: +state.teamSize || 0,
-    teams: state.teams || []
-  };
+  state.status = 'active';
+  state.round = next;
+  state.type = type;
+  state.duration = duration;
+  state.topic = state.topic || 'Тестирование студентов';
+  state.startedAt = serverNow();     // время сервера (синхронизировано с PostgreSQL)
+  state.lastCorrect = null;
   try {
-    await apiPut('rooms/' + room + '.json', st, auth);
-    state = st;
+    state = await dbSaveRoom(state);
     answersByRound[next] = {};
     enterRound();
   } catch (e) {
@@ -1027,7 +1032,7 @@ function answerGroupEl(title, names, onOk) {
 }
 
 /* ---------------- проверка раунда и подсчёт очков ----------------
-   Очки ведутся в results/{room}.json (scores[sid]):
+   Очки ведутся в таблице blitz.scores (scores[sid]):
    {name, points, correct, wrong, skip, streak, time}.
    Актуальные правила за вопрос:
    — верный ответ: S = 10 · M(n) + B, где n — длина серии ВКЛЮЧАЯ
@@ -1040,13 +1045,13 @@ function answerGroupEl(title, names, onOk) {
    считаются ошибившимися (−7, серия сброс), пропустившие — как пропуск. */
 
 async function closeRound(correctKey) {
-  const res = (await apiGet('results/' + room + '.json', auth)) ||
-    { rounds: [], scores: {}, finished: false };
   const n = state.round;
   const dur = state.duration;
-  const ansAll = answersByRound[n] || {};
-  // свежие данные бонусов: студент мог зарядить бонус прямо перед проверкой
+  // свежие данные с сервера: ответы, состав, бонусы и очки
+  const ansAll = await dbGetAnswers(room, n);
+  students = await dbGetStudents(room);
   await refreshBonuses();
+  const res = { scores: await dbGetScores(room), rounds: await dbGetRounds(room) };
 
   Object.keys(students).forEach(function (sid) {
     if (!res.scores[sid]) {
@@ -1058,6 +1063,7 @@ async function closeRound(correctKey) {
     if (!students[sid]) delete res.scores[sid];
   });
 
+  const bonusWrites = [];
   for (const sid of Object.keys(res.scores)) {
     const s = res.scores[sid];
     if (students[sid]) s.name = students[sid].name;
@@ -1101,7 +1107,7 @@ async function closeRound(correctKey) {
 
     /* израсходованные бонусы: помечаем used и снимаем заряд на этот
        вопрос (заодно убираем случайно оставшийся устаревший заряд) */
-    if (b && students[sid]) {
+    if (b) {
       let dirty = false;
       ['double', 'triple', 'time'].forEach(function (k) {
         const v = +b[k];
@@ -1113,19 +1119,18 @@ async function closeRound(correctKey) {
         if (v <= n) { b[k] = null; dirty = true; }
       });
       if (dirty) {
-        b.updated = new Date().toISOString();
         bonusesCache[sid] = b;
-        apiPut('bonuses/' + room + '/' + sid + '.json', b, auth)
-          .catch(function () { /* повторим при следующей проверке */ });
+        bonusWrites.push(dbSaveBonus(room, b).catch(function () { /* повторим при следующей проверке */ }));
       }
     }
   }
+  await Promise.all(bonusWrites);
 
+  await dbSaveScores(room, res.scores);
   const meta = { n: n, type: state.type, duration: dur, correctKey: correctKey };
+  await dbSaveRound(room, meta);
   const rt = res.rounds.find(function (r) { return r.n === n; });
   if (rt) Object.assign(rt, meta); else res.rounds.push(meta);
-  res.updated = new Date().toISOString();
-  await apiPut('results/' + room + '.json', res, auth);
   lastResults = res;
   return res;
 }
@@ -1145,7 +1150,7 @@ async function judge(key, title) {
     judged = true;
     state.status = 'judge';
     state.lastCorrect = normKey;
-    await apiPut('rooms/' + room + '.json', state, auth);
+    state = await dbSaveRoom(state);
     renderRound();
     // анимация пересчёта ~5 секунд, затем автоматический возврат
     // в режим ожидания — кнопка «Следующий раунд» не нужна
@@ -1168,7 +1173,7 @@ $('btn-skip').addEventListener('click', async function () {
     judged = true;
     state.status = 'judge';
     state.lastCorrect = null;
-    await apiPut('rooms/' + room + '.json', state, auth);
+    state = await dbSaveRoom(state);
     renderRound();
     runRecalcCountdown();
   } catch (e) {
@@ -1190,7 +1195,7 @@ function backToLobby() {
 
 /* ---------------- завершение теста ----------------
    Каждая комната работает только на ОДИН тест: после завершения
-   результаты всех студентов сохраняются в общую статистику (stats.json),
+   результаты всех студентов сохраняются в общую статистику (таблица stats),
    студенты получают свой итоговый балл и место (через standings в
    состоянии комнаты), затем комната УДАЛЯЕТСЯ — войти в неё снова
    нельзя, пока преподаватель не создаст её заново. */
@@ -1200,7 +1205,9 @@ $('btn-finish').addEventListener('click', finish);
 async function finish() {
   let res = lastResults;
   if (!res) {
-    try { res = await apiGet('results/' + room + '.json', auth); } catch (e) { /* ещё нет файла */ }
+    try {
+      res = { scores: await dbGetScores(room), rounds: await dbGetRounds(room) };
+    } catch (e) { /* ещё нет данных */ }
   }
   const hasStudents = !!(res && res.scores && Object.keys(res.scores).length);
   if (!confirm(hasStudents
@@ -1230,15 +1237,10 @@ async function finish() {
           }
         });
       }
-      res.updated = res.finishedAt;
-      await apiPut('results/' + r + '.json', res, auth);
       lastResults = res;
 
       // запись в общую статистику
-      let stats = null;
-      try { stats = await apiGet('stats.json', auth); } catch (e) { /* ещё нет файла */ }
-      if (!Array.isArray(stats)) stats = [];
-      stats.push({
+      await dbAddStat({
         date: res.finishedAt,
         topic: res.topic,
         room: r,
@@ -1257,7 +1259,6 @@ async function finish() {
           };
         })
       });
-      await apiPut('stats.json', stats, auth);
     } else {
       // пустая комната: результатов нет — только закрываем и удаляем
       lastResults = null;
@@ -1267,6 +1268,7 @@ async function finish() {
     // статус done: студенты (если были) прочитают свой балл и место;
     // вход в комнату после этого закрыт
     state.status = 'done';
+    state.finishedAt = new Date().toISOString();
     if (hasStudents) {
       state.standings = res.standings.map(function (row) {
         return {
@@ -1276,9 +1278,11 @@ async function finish() {
         };
       });
     }
-    await apiPut('rooms/' + r + '.json', state, auth);
+    state = await dbSaveRoom(state);
 
     localStorage.removeItem('blitz_teach_room');
+    clearInterval(pollInt);
+    if (unsub) { unsub(); unsub = null; }
     renderFinal();
     show('sec-final');
 
@@ -1290,25 +1294,10 @@ async function finish() {
   }
 }
 
-/* Полное удаление данных комнаты: профили студентов, ответы, бонусы,
-   результаты и сам файл комнаты. */
+/* Полное удаление данных комнаты: одна команда DELETE убирает комнату,
+   а каскад внешних ключей — студентов, ответы, бонусы, очки и раунды. */
 async function cleanupRoom(r) {
-  const rm = function (p) { return apiDelete(p, auth).catch(function () { /* нет файла — ок */ }); };
-  /* каталог удаляем файлами пачками параллельно: у большой комнаты сотни
-     файлов, по одному это занимает минуты */
-  const wipe = async function (dir) {
-    try {
-      const files = await apiList(dir);
-      for (let i = 0; i < files.length; i += 12) {
-        await Promise.all(files.slice(i, i + 12).map(function (f) { return rm(dir + '/' + f); }));
-      }
-    } catch (e) { /* нет каталога — ок */ }
-  };
-  await wipe('students/' + r);
-  await wipe('answers/' + r);
-  await wipe('bonuses/' + r);
-  await rm('results/' + r + '.json');
-  await rm('rooms/' + r + '.json'); // после этого вход в комнату невозможен
+  try { await dbDeleteRoom(r); } catch (e) { /* уже удалена или нет связи — ок */ }
 }
 
 function renderFinal() {
@@ -1366,23 +1355,12 @@ $('btn-csv').addEventListener('click', function () {
 $('btn-new').addEventListener('click', async function () {
   if (!confirm('Создать новую комнату для нового теста?')) return;
   try {
-    await syncClock();
+    await syncClock(true);
     let nr = null, st = null;
-    do { nr = randomRoom(); st = await apiGet('rooms/' + nr + '.json', auth); }
-    while (st);
+    do { nr = randomRoom(); st = await dbGetRoom(nr); } while (st);
     room = nr;
-    state = { status: 'lobby', round: 0, topic: 'Тестирование студентов', created: new Date().toISOString() };
-    await apiPut('rooms/' + room + '.json', state, auth);
-    students = {};
-    seenStudents.clear();
-    answersByRound = {};
-    seenAnswerFiles.clear();
-    lastResults = null;
-    judged = false;
-    judging = false;
-    lastJudgedKey = null;
-    lastJudgedTitle = '';
-    curRound = 0;
+    state = await dbCreateRoom({ code: room, status: 'lobby', round: 0, topic: 'Тестирование студентов' });
+    resetRoomState();
     localStorage.setItem('blitz_teach_room', room);
     enterLobby();
   } catch (e) {
@@ -1394,6 +1372,7 @@ $('btn-new').addEventListener('click', async function () {
 $('btn-home').addEventListener('click', function () {
   clearInterval(pollInt);
   clearInterval(roundTimerInt);
+  if (unsub) { unsub(); unsub = null; }
   roundBoxOn = false;
   show('sec-stats');
   loadStats();
