@@ -85,6 +85,9 @@
         <button id="q-send">Отправить ответ</button>
       </div>
     </div>
+    <div class="row" style="margin-top:14px">
+      <button id="q-skip" class="ghost">Пропустить вопрос (−3, серия сохранится)</button>
+    </div>
   </section>
 
   <section id="sec-sent" class="card hidden">
@@ -104,13 +107,12 @@
 
   <section id="sec-final" class="card hidden">
     <h2>Итоги теста</h2>
-    <p class="muted">Ваш результат (очки, верно, неверно, время и место) — в панели сверху.
-    Полный рейтинг показывает преподаватель.</p>
+    <div class="final-me" id="final-me"></div>
+    <p class="muted">Полный рейтинг показывает преподаватель.</p>
     <div class="podium-cap">Три лучших результата</div>
     <div class="podium" id="final-top3"></div>
   </section>
 </div>
-<script src="js/common.js"></script>
-<script src="js/student.js"></script>
+<script type="module" src="js/student.js?v=20261231"></script>
 </body>
 </html>

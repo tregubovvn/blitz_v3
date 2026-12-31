@@ -1,34 +1,18 @@
 'use strict';
 
 /* =====================================================================
-   Блиц-опрос — общий модуль (страницы преподавателя и студента)
-   Обмен данными: JSON-файлы на сервере 194.87.103.77 через nginx
-   (GET — чтение, PUT — запись; каталоги создаёт сам nginx).
+   Блиц-опрос — общие правила и чистые функции (без обращения к сети):
+   параметры теста, очки за вопрос, рейтинг, группы, текстовые ответы,
+   преобразование строк БД ↔ объекты состояния.
    ===================================================================== */
 
-/* ====== Адрес обмена данными: определяется АВТОМАТИЧЕСКИ ======
-   — Страница открыта с сервера nginx (http://194.87.103.77/blitz/…):
-     API доступен по тому же пути (/blitz/data) — CORS вообще не нужен.
-   — Страница открыта на GitHub Pages (*.github.io) или локально при
-     отладке (localhost, 127.0.0.1): запросы идут на
-     http://194.87.103.77/blitz/data — нужен CORS, он уже настроен
-     в nginx/blitz.conf (Access-Control-Allow-Origin *).
-   ВАЖНО для отладки на GitHub Pages: открывайте страницу по http://
-   (НЕ включайте "Enforce HTTPS"), иначе браузер заблокирует запросы
-   к http-API как mixed content. Если API будет по HTTPS — замените
-   строку ниже на https-адрес.
-   Если отлаживаете с другого хоста по LAN-IP — задайте адрес явно. */
-const API_BASE = /(\.github\.io|localhost|127\.0\.0\.1)$/.test(location.hostname)
-  ? 'http://194.87.103.77/blitz/data'  // отладка: GitHub Pages / локально
-  : '/blitz/data';                     // продакшн: тот же сервер nginx
-
 /* Параметры теста */
-const CHOICE_OPTIONS   = ['А', 'Б', 'В', 'Г', 'Д'];
-const CHOICE_SECONDS   = 20;   // раунд «выбор варианта»
-const TEXT_SECONDS     = 40;   // раунд «ввод текста»
-const GRACE_SECONDS    = 3;    // запас на задержки сети при отправке
-const MISS_PENALTY_SEC = 5;    // штраф ко времени за пропущенный раунд
-const POLL_MS          = 1500; // период опроса сервера
+export const CHOICE_OPTIONS   = ['А', 'Б', 'В', 'Г', 'Д'];
+export const CHOICE_SECONDS   = 20;   // раунд «выбор варианта»
+export const TEXT_SECONDS     = 40;   // раунд «ввод текста»
+export const GRACE_SECONDS    = 3;    // запас на задержки сети при отправке
+export const MISS_PENALTY_SEC = 5;    // штраф ко времени за пропущенный раунд
+export const POLL_MS          = 2500; // запасной опрос (основной канал — Realtime)
 
 /* ---------------- очки за вопрос (актуальные правила) ----------------
    Верный ответ:      S = 10 · M(n) + B,  n — длина серии ВКЛЮЧАЯ текущий
@@ -38,97 +22,32 @@ const POLL_MS          = 1500; // период опроса сервера
    Неверный ответ:    S = −7, серия сбрасывается (n = 0).
    Пропуск (кнопка):  S = −3, серия СОХРАНЯЕТСЯ.
    Таймаут / нет ответа: S = −3, серия сбрасывается. */
-const S_CORRECT = 10;   // база верного ответа
-const S_WRONG   = -7;   // неверный ответ
-const S_SKIP    = -3;   // намеренный пропуск
-const S_TIMEOUT = -3;   // не ответил вовремя
-const BONUS_MIN = 4;    // бонус за скорость при ответе в последний момент
-const BONUS_MAX = 8;    // бонус за скорость при мгновенном ответе
-const TIME_BONUS_SEC = 80; // бонус «Время»: −80 с от общего времени при верном ответе
+export const S_CORRECT = 10;   // база верного ответа
+export const S_WRONG   = -7;   // неверный ответ
+export const S_SKIP    = -3;   // намеренный пропуск
+export const S_TIMEOUT = -3;   // не ответил вовремя
+export const BONUS_MIN = 4;    // бонус за скорость при ответе в последний момент
+export const BONUS_MAX = 8;    // бонус за скорость при мгновенном ответе
+export const TIME_BONUS_SEC = 80; // бонус «Время»: −80 с от общего времени при верном ответе
 
 /* Множитель серии по её длине n (включая текущий верный ответ) */
-function streakMult(n) { n = +n || 0; return n >= 7 ? 3 : (n >= 4 ? 2 : 1); }
+export function streakMult(n) { n = +n || 0; return n >= 7 ? 3 : (n >= 4 ? 2 : 1); }
 
 /* Бонус за скорость: elapsed — затраченное время, dur — длительность раунда.
    Ответил мгновенно → +8, в последний момент → +4 (шаг 1 очко). */
-function speedBonus(elapsed, dur) {
+export function speedBonus(elapsed, dur) {
   const f = dur > 0 ? Math.max(0, Math.min(1, (dur - (+elapsed || 0)) / dur)) : 0;
   return Math.round(BONUS_MIN + (BONUS_MAX - BONUS_MIN) * f);
 }
+
 /* Подписи вариантов: «1.А», «2.Б», «3.В», «4.Г», «5.Д» */
-function optionLabel(i) { return (i + 1) + '.' + CHOICE_OPTIONS[i]; }
+export function optionLabel(i) { return (i + 1) + '.' + CHOICE_OPTIONS[i]; }
 
-const GROUP_NAMES = ['Отлично · Золото', 'Хорошо · Серебро', 'Удовлетворительно · Бронза'];
-
-/* ---------------- низкоуровневый обмен с nginx ---------------- */
-
-function apiUrl(path) { return API_BASE + '/' + path; }
-
-async function apiGet(path, auth) {
-  const headers = {};
-  if (auth) headers['Authorization'] = auth;
-  const r = await fetch(apiUrl(path), { method: 'GET', cache: 'no-store', headers });
-  if (r.status === 404) return null;
-  if (!r.ok) throw new Error('GET ' + r.status);
-  return r.json();
-}
-
-async function apiPut(path, obj, auth) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (auth) headers['Authorization'] = auth;
-  const r = await fetch(apiUrl(path), {
-    method: 'PUT',
-    headers: headers,
-    body: JSON.stringify(obj)
-  });
-  if (!r.ok) throw new Error('PUT ' + r.status);
-  return true;
-}
-
-/* Удаление файла (nginx WebDAV DELETE). Отсутствие файла — не ошибка. */
-async function apiDelete(path, auth) {
-  const headers = {};
-  if (auth) headers['Authorization'] = auth;
-  const r = await fetch(apiUrl(path), { method: 'DELETE', headers: headers });
-  if (r.status === 404) return true;
-  if (!r.ok) throw new Error('DELETE ' + r.status);
-  return true;
-}
-
-/* Список .json-файлов каталога через autoindex nginx (HTML-листинг) */
-async function apiList(dir) {
-  const r = await fetch(apiUrl(dir) + '/', { cache: 'no-store' });
-  if (r.status === 404) return [];
-  if (!r.ok) throw new Error('LIST ' + r.status);
-  const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-  const out = [];
-  doc.querySelectorAll('a[href]').forEach(function (a) {
-    const h = decodeURIComponent(a.getAttribute('href'));
-    if (h.endsWith('/')) return;               // подкаталоги не нужны
-    const name = h.split('/').pop();
-    if (name.toLowerCase().endsWith('.json')) out.push(name);
-  });
-  return out;
-}
-
-/* ---------------- серверное время (по заголовку Date) ----------------
-   Точная синхронизация часов не требуется: смещение определяется по
-   заголовку Date ответа nginx и используется только чтобы студенты,
-   зашедшие в середине раунда, видели оставшееся время. */
-
-let _clockOffset = 0;
-async function syncClock() {
-  try {
-    const r = await fetch(apiUrl('../probe' + Math.random().toString(36).slice(2)), { cache: 'no-store' });
-    const d = r.headers.get('Date');
-    if (d) _clockOffset = new Date(d).getTime() - Date.now();
-  } catch (e) { /* нет связи — используем локальные часы */ }
-}
-function serverNow() { return Date.now() + _clockOffset; }
+export const GROUP_NAMES = ['Отлично · Золото', 'Хорошо · Серебро', 'Удовлетворительно · Бронза'];
 
 /* ---------------- вспомогательное ---------------- */
 
-function normText(s) {
+export function normText(s) {
   return String(s == null ? '' : s).trim().toLowerCase()
     .replace(/ё/g, 'е')
     .replace(/[^0-9a-zа-я\s-]/gi, ' ')   // знаки препинания — в пробел
@@ -140,9 +59,9 @@ function normText(s) {
    нормированное по длине более длинного слова. Порог 0.80 — это порог
    СХОЖЕСТИ: слова объединяются, если 1 − dist/maxLen ≥ 0.80,
    т.е. нормированное расстояние не больше 0.20. */
-const TEXT_SIM = 0.80;
+export const TEXT_SIM = 0.80;
 
-function dlDistance(a, b) {
+export function dlDistance(a, b) {
   a = String(a); b = String(b);
   const m = a.length, n = b.length;
   if (m === 0) return n;
@@ -168,19 +87,19 @@ function dlDistance(a, b) {
 }
 
 /* Схожесть 0…1: 1 — строки одинаковы */
-function textSim(a, b) {
+export function textSim(a, b) {
   const L = Math.max(String(a).length, String(b).length, 1);
   return 1 - dlDistance(a, b) / L;
 }
 
-function isSimilarText(a, b) {
+export function isSimilarText(a, b) {
   return textSim(a, b) >= TEXT_SIM;
 }
 
 /* Группировка текстовых ответов: приходит список {answer, name},
    возвращаются кластеры близких ответов {key, title, names, count}.
    Эталоном кластера становится первый пришедший ответ. */
-function textCluster(items) {
+export function textCluster(items) {
   const groups = [];
   (items || []).forEach(function (it) {
     const n = normText(it.answer);
@@ -197,8 +116,8 @@ function textCluster(items) {
 
 const _TR = { 'а':'a','б':'b','в':'v','г':'g','д':'d','е':'e','ё':'e','ж':'zh','з':'z','и':'i','й':'y','к':'k','л':'l','м':'m','н':'n','о':'o','п':'p','р':'r','с':'s','т':'t','у':'u','ф':'f','х':'h','ц':'c','ч':'ch','ш':'sh','щ':'sch','ъ':'','ы':'y','ь':'','э':'e','ю':'yu','я':'ya' };
 
-/* латинский id из имени (для имён файлов) + случайный суффикс */
-function safeId(name) {
+/* латинский id из имени + случайный суффикс */
+export function safeId(name) {
   const base = String(name || '').toLowerCase().split('')
     .map(function (ch) { return Object.prototype.hasOwnProperty.call(_TR, ch) ? _TR[ch] : ch; })
     .filter(function (ch) { return /[a-z0-9]/.test(ch); })
@@ -206,18 +125,18 @@ function safeId(name) {
   return (base || 'student') + '-' + Math.random().toString(36).slice(2, 6);
 }
 
-function safeRoom(s) {
+export function safeRoom(s) {
   return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
 }
 
-function randomRoom() {
+export function randomRoom() {
   const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let s = '';
   for (let i = 0; i < 5; i++) s += abc[Math.floor(Math.random() * abc.length)];
   return s;
 }
 
-function fmtTime(sec) {
+export function fmtTime(sec) {
   sec = Math.round(+sec || 0);
   if (sec < 60) return sec + ' с';
   const m = Math.floor(sec / 60), s = sec % 60;
@@ -228,7 +147,7 @@ function fmtTime(sec) {
    настройки комнаты задают доли с точностью до 10 %), метод наибольших
    остатков, чтобы при маленьком числе участников квоты распределялись
    корректно. Возвращает [кол-во «отлично», «хорошо», «удовлетворительно»]. */
-function splitGroups(n, shares) {
+export function splitGroups(n, shares) {
   const sh = (Array.isArray(shares) && shares.length === 3) ? shares : [50, 30, 20];
   const quota = [n * sh[0] / 100, n * sh[1] / 100, n * sh[2] / 100];
   const cnt = quota.map(Math.floor);
@@ -242,12 +161,9 @@ function splitGroups(n, shares) {
 
 /* Рейтинг из накопленных результатов: балл = 70% за набранные очки
    (относительно максимума) + 30% за скорость (меньше суммарное время —
-   лучше), сортировка и деление на группы 50/30/20.
-   Очки за вопрос: верный — 10 · M(серии) + бонус за скорость (+4…+8),
-   неверный — −7 (серия обнуляется), пропуск — −3 (серия сохраняется),
-   таймаут — −3 (серия обнуляется).
+   лучше), сортировка и деление на группы по долям комнаты.
    Каждая строка получает place (место) и group (0=Золото, 1=Серебро, 2=Бронза). */
-function rankFromScores(scores, shares) {
+export function rankFromScores(scores, shares) {
   const rows = Object.keys(scores || {}).map(function (sid) {
     const s = scores[sid] || {};
     return {
@@ -286,7 +202,7 @@ function rankFromScores(scores, shares) {
 
 /* Сортировка строк по НАБРАННЫМ ОЧКАМ (не по итоговому баллу):
    очки ↓, при равенстве — меньше времени, затем по ФИО. */
-function rankByPoints(rows) {
+export function rankByPoints(rows) {
   return (rows || []).slice().sort(function (a, b) {
     return (+b.points || 0) - (+a.points || 0) ||
       (+a.time || 0) - (+b.time || 0) ||
@@ -295,7 +211,7 @@ function rankByPoints(rows) {
 }
 
 /* Тройка лидеров по очкам из карты scores{sid: {name, points, time, score}} */
-function topByPoints(scores, n) {
+export function topByPoints(scores, n) {
   const rows = Object.keys(scores || {}).map(function (sid) {
     const s = scores[sid] || {};
     return {
@@ -312,7 +228,7 @@ function topByPoints(scores, n) {
    участников этой же команды — составы разной длины становятся сопоставимы.
    Сортировка по итоговым очкам; группы (Золото/Серебро/Бронза) — по тем же
    долям, что и у студентов, но применённым к числу КОМАНД. */
-function rankTeams(scores, teams, shares) {
+export function rankTeams(scores, teams, shares) {
   const rows = (teams || []).map(function (t) {
     const sids = t.sids || [];
     const names = sids.map(function (sid, i) {
@@ -353,7 +269,7 @@ function rankTeams(scores, teams, shares) {
 
 /* Проверка ФИО: минимум два слова (фамилия и имя), только буквы,
    дефис и пробел. Возвращает нормализованное имя или null. */
-function validFullName(v) {
+export function validFullName(v) {
   const s = String(v || '').replace(/\s+/g, ' ').trim();
   if (s.length < 5) return null;
   if (!/^[А-ЯЁа-яёA-Za-z\- ]+$/.test(s)) return null;
@@ -364,4 +280,99 @@ function validFullName(v) {
       return w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : w;
     }).join('-');
   }).join(' ');
+}
+
+/* ---------------- строки БД ↔ объекты состояния ----------------
+   В JS комната живёт в прежнем виде (camelCase, время в миллисекундах),
+   в таблице blitz.rooms — snake_case, время timestamptz. */
+
+export function normRoom(r) {
+  if (!r) return null;
+  return {
+    code: r.code,
+    status: r.status || 'lobby',
+    round: +r.round || 0,
+    type: r.type || null,
+    duration: r.duration == null ? null : +r.duration,
+    topic: r.topic || 'Тестирование студентов',
+    startedAt: r.started_at ? new Date(r.started_at).getTime() : null,
+    lastCorrect: r.last_correct == null ? null : r.last_correct,
+    groups: (r.groups && r.groups.gold != null)
+      ? r.groups : { gold: 50, silver: 30, bronze: 20 },
+    teamMode: !!r.team_mode,
+    teamSize: +r.team_size || 0,
+    teams: Array.isArray(r.teams) ? r.teams : [],
+    standings: Array.isArray(r.standings) ? r.standings : null,
+    created: r.created_at || null,
+    finishedAt: r.finished_at || null
+  };
+}
+
+export function roomToRow(st) {
+  const row = {
+    status: st.status || 'lobby',
+    round: +st.round || 0,
+    type: st.type || null,
+    duration: st.duration == null ? null : +st.duration,
+    topic: st.topic || 'Тестирование студентов',
+    started_at: st.startedAt ? new Date(st.startedAt).toISOString() : null,
+    last_correct: st.lastCorrect == null ? null : st.lastCorrect,
+    groups: st.groups || { gold: 50, silver: 30, bronze: 20 },
+    team_mode: !!st.teamMode,
+    team_size: +st.teamSize || 0,
+    teams: Array.isArray(st.teams) ? st.teams : [],
+    standings: Array.isArray(st.standings) ? st.standings : null,
+    finished_at: st.finishedAt ? new Date(st.finishedAt).toISOString() : null
+  };
+  if (st.code) row.code = st.code;
+  return row;
+}
+
+export function normBonus(b) {
+  if (!b) return null;
+  return {
+    sid: b.sid, name: b.name || b.sid,
+    double: b.double_round == null ? null : +b.double_round,
+    triple: b.triple_round == null ? null : +b.triple_round,
+    time: b.time_round == null ? null : +b.time_round,
+    used: Array.isArray(b.used) ? b.used.slice() : []
+  };
+}
+
+export function bonusToRow(room, b) {
+  return {
+    room_code: room,
+    sid: b.sid,
+    name: b.name || b.sid,
+    double_round: b.double ? +b.double : null,
+    triple_round: b.triple ? +b.triple : null,
+    time_round: b.time ? +b.time : null,
+    used: Array.isArray(b.used) ? b.used : []
+  };
+}
+
+export function normScore(s) {
+  return {
+    name: s.name,
+    points: +s.points || 0,
+    correct: +s.correct || 0,
+    wrong: +s.wrong || 0,
+    skip: +s.skips || 0,
+    streak: +s.streak || 0,
+    time: +s.time_sec || 0
+  };
+}
+
+export function scoreToRow(room, sid, s) {
+  return {
+    room_code: room,
+    sid: sid,
+    name: s.name || sid,
+    points: Math.round(+s.points || 0),
+    correct: +s.correct || 0,
+    wrong: +s.wrong || 0,
+    skips: +s.skip || 0,
+    streak: +s.streak || 0,
+    time_sec: +s.time || 0
+  };
 }
