@@ -210,6 +210,6 @@ end $$;
 --    Settings → Exposed schemas (добавить blitz).
 --    В списке сохраняются и схемы других приложений проекта.
 -- ------------------------------------------------------------
-alter role authenticator set pgrst.db_schemas = 'public, studentgrades, blitz';
+alter role authenticator set pgrst.db_schemas = 'public, studentgrades, blitz, studentresults';
 notify pgrst, 'reload config';
 notify pgrst, 'reload schema';

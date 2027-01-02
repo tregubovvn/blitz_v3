@@ -8,7 +8,9 @@
   содержимое). Для отладки — **GitHub Pages** и локальный запуск.
 - **Данные** — **Supabase** (PostgreSQL + Data API + Realtime), отдельная схема **`blitz`**:
   таблицы `rooms`, `students`, `answers`, `bonuses`, `scores`, `rounds`, `stats` и функция
-  серверного времени `server_now()`. Изменения приходят событиями Supabase Realtime
+  серверного времени `server_now()`. В том же проекте Supabase в отдельных схемах живут
+  `studentgrades` (журнал оценок) и `studentresults` (результаты Student Tracker из
+  `save_all_result`). Изменения приходят событиями Supabase Realtime
   (клиент перечитывает данные), плюс запасной опрос раз в 2,5 с.
 - **Настройки подключения** — `js/config.js` (Project URL, `anon` key, схема `blitz`).
   Доступ ограничивают RLS-политики: в учебном сценарии (вход по коду комнаты и ФИО,
@@ -172,8 +174,8 @@ blitz.stats     — статистика завершённых тестов: д
    - функцию `blitz.server_now()` (время PostgreSQL в мс epoch — для синхронизации часов);
    - `replica identity full` и добавление таблиц в публикацию `supabase_realtime` (Realtime);
    - схему `blitz` в Exposed schemas PostgREST:
-     `alter role authenticator set pgrst.db_schemas = 'public, studentgrades, blitz';`
-     (схема `studentgrades` из другого приложения сохраняется).
+     `alter role authenticator set pgrst.db_schemas = 'public, studentgrades, blitz, studentresults';`
+     (схемы `studentgrades` и `studentresults` других приложений сохраняются).
 3. Проверьте **Integrations → Data API → Settings → Exposed schemas**: должна быть
    `blitz`. Если её нет — добавьте (можно вручную) и нажмите Save.
 4. В **Project Settings → API** скопируйте **Project URL** и **anon public key** в
@@ -193,7 +195,7 @@ curl -X POST "https://mjntlehokxxfslpphvye.supabase.co/rest/v1/rpc/server_now" \
 
 > Если при обращении к таблицам ошибка `PGRST106 Invalid schema: blitz` — схема не попала
 > в Exposed schemas: добавьте её в Dashboard → Integrations → Data API → Settings или выполните
-> `alter role authenticator set pgrst.db_schemas = 'public, studentgrades, blitz'; notify pgrst, 'reload config';`
+> `alter role authenticator set pgrst.db_schemas = 'public, studentgrades, blitz, studentresults'; notify pgrst, 'reload config';`
 > (перечислите все схемы, которые должны остаться открытыми).
 
 ## Шаг 2. Локальный запуск
